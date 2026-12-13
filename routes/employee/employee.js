@@ -7,7 +7,89 @@ const crypto = require("crypto");
 const minioClient = require("../../DB/minio");
 const { pool } = require("../../DB/psql");
 const { veriftJWT } = require("../../auth/jwt");
+// ============================================
+// EMPLOYEE JWT AUTHENTICATION
+// ============================================
 
+async function employeeAuth(req, res, next) {
+    try {
+        const authHeader = req.headers.authorization;
+
+        if (!authHeader || !authHeader.startsWith("Bearer ")) {
+            return res.status(401).json({
+                success: false,
+                message: "Authorization token required."
+            });
+        }
+
+        const token = authHeader.split(" ")[1];
+
+        const decoded = await veriftJWT(token);
+
+        if (!decoded?.id || !decoded?.company_id) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid employee token."
+            });
+        }
+
+        req.user = decoded;
+
+        next();
+
+    } catch (error) {
+        console.error("Employee JWT Error:", error);
+
+        return res.status(401).json({
+            success: false,
+            message: "Invalid or expired token."
+        });
+    }
+}
+
+
+// ============================================
+// UUID VALIDATION
+// ============================================
+
+function isUUID(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+
+// ============================================
+// MINIO SIGNED IMAGE URL GENERATOR
+// ============================================
+
+async function addSignedImageUrls(images) {
+    return Promise.all(
+        images.map(async (image) => {
+            try {
+                const imageUrl = await minioClient.presignedGetObject(
+                    image.bucket_name || VISIT_BUCKET,
+                    image.object_key,
+                    15 * 60
+                );
+
+                return {
+                    ...image,
+                    image_url: imageUrl
+                };
+
+            } catch (error) {
+                console.error(
+                    "MinIO Image URL Error:",
+                    error.message
+                );
+
+                return {
+                    ...image,
+                    image_url: null
+                };
+            }
+        })
+    );
+}
 // ============================================
 // AUTHENTICATION MIDDLEWARE
 // ============================================
@@ -102,8 +184,29 @@ router.post(
         const uploadedObjects = [];
 
         try {
-            const employeeId = req.user.id;
-            const companyId = req.user.company_id;
+   
+const authHeader = req.headers.authorization;
+
+if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  return res.status(401).json({
+    success: false,
+    message: 'Authorization token missing'
+  });
+}
+
+const token = authHeader.split(' ')[1];
+
+const decoded = await veriftJWT(token);
+        const employeeId = decoded.id;
+
+if (!employeeId) {
+  return res.status(400).json({
+    success: false,
+    message: "employee_id is required"
+  });
+}
+           const companyId = decoded.company_id;
+
             const visitId = req.params.visitId;
 
             const files = req.files || [];
@@ -992,8 +1095,9 @@ router.get("/assignments/:id", async (req, res) => {
 // ?page=1&limit=10
 // ============================================
 
-router.get("/visits", async (req, res) => {
+router.get("/visits", employeeAuth, async (req, res) => {
     try {
+
         const employeeId = req.user.id;
         const companyId = req.user.company_id;
 
@@ -1005,8 +1109,16 @@ router.get("/visits", async (req, res) => {
             limit = 10
         } = req.query;
 
-        const currentPage = Math.max(parseInt(page) || 1, 1);
-        const pageLimit = Math.min(Math.max(parseInt(limit) || 10, 1), 100);
+        const currentPage = Math.max(
+            parseInt(page) || 1,
+            1
+        );
+
+        const pageLimit = Math.min(
+            Math.max(parseInt(limit) || 10, 1),
+            100
+        );
+
         const offset = (currentPage - 1) * pageLimit;
 
         const conditions = [
@@ -1024,7 +1136,9 @@ router.get("/visits", async (req, res) => {
             "CANCELLED"
         ];
 
+        // STATUS FILTER
         if (status) {
+
             const normalizedStatus = status.toUpperCase();
 
             if (!allowedStatuses.includes(normalizedStatus)) {
@@ -1035,16 +1149,27 @@ router.get("/visits", async (req, res) => {
             }
 
             values.push(normalizedStatus);
-            conditions.push(`v.status = $${values.length}`);
+
+            conditions.push(
+                `v.status = $${values.length}`
+            );
         }
 
+        // FROM DATE
         if (from_date) {
+
             values.push(from_date);
-            conditions.push(`v.created_at >= $${values.length}::date`);
+
+            conditions.push(
+                `v.created_at >= $${values.length}::date`
+            );
         }
 
+        // TO DATE
         if (to_date) {
+
             values.push(to_date);
+
             conditions.push(
                 `v.created_at < ($${values.length}::date + INTERVAL '1 day')`
             );
@@ -1052,10 +1177,16 @@ router.get("/visits", async (req, res) => {
 
         const whereClause = conditions.join(" AND ");
 
+        // ========================================
+        // TOTAL COUNT
+        // ========================================
+
         const countResult = await pool.query(
             `
             SELECT COUNT(*)::int AS total
+
             FROM target_visits v
+
             WHERE ${whereClause}
             `,
             values
@@ -1063,84 +1194,396 @@ router.get("/visits", async (req, res) => {
 
         const total = countResult.rows[0].total;
 
-        const dataValues = [...values, pageLimit, offset];
+        // ========================================
+        // FETCH VISITS
+        // ========================================
+
+        const dataValues = [
+            ...values,
+            pageLimit,
+            offset
+        ];
 
         const visitsResult = await pool.query(
-    `
-    SELECT
-        v.id AS visit_id,
-        v.assignment_id,
-        v.target_id,
-        v.visit_type,
-        v.status,
-        v.verification_status,
-        v.captured_latitude,
-        v.captured_longitude,
-        v.gps_accuracy_meters,
-        v.distance_from_target_meters,
-        v.location_captured_at,
-        v.started_at,
-        v.completed_at,
-        v.created_at,
+            `
+            SELECT
 
-        t.target_name,
-        t.address,
+                v.id AS visit_id,
+                v.company_id,
+                v.employee_id,
+                v.assignment_id,
+                v.target_id,
 
-        c.name AS campaign_name,
+                v.visit_type,
+                v.status,
+                v.verification_status,
 
-        r.interest_level,
-        r.marketing_rating,
-        r.contact_person_met,
-        r.discussion_details,
-        r.employee_remarks,
-        r.demo_required,
-        r.followup_required,
-        r.followup_date
+                v.captured_latitude,
+                v.captured_longitude,
+                v.gps_accuracy_meters,
+                v.distance_from_target_meters,
 
-    FROM target_visits v
+                v.location_captured_at,
+                v.started_at,
+                v.completed_at,
+                v.created_at,
 
-    JOIN targets t
-        ON t.id = v.target_id
-       AND t.company_id = v.company_id
+                t.target_name,
+                t.address,
+                t.category_id,
+                t.city_id,
+                t.latitude AS target_latitude,
+                t.longitude AS target_longitude,
+                t.allowed_radius,
+                t.approval_status AS target_approval_status,
 
-    LEFT JOIN target_assignments a
-        ON a.id = v.assignment_id
-       AND a.company_id = v.company_id
+                city.city_name,
 
-    LEFT JOIN campaigns c
-        ON c.id = a.campaign_id
-       AND c.company_id = v.company_id
+                c.id AS campaign_id,
+                c.name AS campaign_name,
 
-    LEFT JOIN target_visit_reports r
-        ON r.visit_id = v.id
+                r.interest_level,
+                r.marketing_rating,
+                r.contact_person_met,
+                r.existing_solution,
+                r.discussion_details,
+                r.employee_remarks,
+                r.demo_required,
+                r.followup_required,
+                r.followup_date,
+                r.submitted_at AS report_submitted_at
 
-    WHERE ${whereClause}
+            FROM target_visits v
 
-    ORDER BY v.created_at DESC
+            JOIN targets t
+                ON t.id = v.target_id
+               AND t.company_id = v.company_id
 
-    LIMIT $${dataValues.length - 1}
-    OFFSET $${dataValues.length}
-    `,
-    dataValues
-);
+            LEFT JOIN cities city
+                ON city.id = t.city_id
+
+            LEFT JOIN target_assignments a
+                ON a.id = v.assignment_id
+               AND a.company_id = v.company_id
+
+            LEFT JOIN campaigns c
+                ON c.id = a.campaign_id
+               AND c.company_id = v.company_id
+
+            LEFT JOIN target_visit_reports r
+                ON r.visit_id = v.id
+
+            WHERE ${whereClause}
+
+            ORDER BY v.created_at DESC
+
+            LIMIT $${dataValues.length - 1}
+            OFFSET $${dataValues.length}
+            `,
+            dataValues
+        );
+
+        // ========================================
+        // FETCH PHOTOS FOR ALL VISITS
+        // ========================================
+
+        const visitIds = visitsResult.rows.map(
+            visit => visit.visit_id
+        );
+
+        let images = [];
+
+        if (visitIds.length > 0) {
+
+            const imageResult = await pool.query(
+                `
+                SELECT
+                    id,
+                    visit_id,
+                    object_key,
+                    bucket_name,
+                    original_filename,
+                    content_type,
+                    file_size,
+                    image_category,
+                    uploaded_at
+
+                FROM target_visit_images
+
+                WHERE visit_id = ANY($1::uuid[])
+
+                ORDER BY uploaded_at DESC
+                `,
+                [visitIds]
+            );
+
+            images = await addSignedImageUrls(
+                imageResult.rows
+            );
+        }
+
+        // ========================================
+        // GROUP PHOTOS BY VISIT
+        // ========================================
+
+        const imagesByVisit = new Map();
+
+        for (const image of images) {
+
+            if (!imagesByVisit.has(image.visit_id)) {
+                imagesByVisit.set(image.visit_id, []);
+            }
+
+            imagesByVisit.get(image.visit_id).push(image);
+        }
+
+        const visits = visitsResult.rows.map(visit => ({
+            ...visit,
+            images: imagesByVisit.get(visit.visit_id) || [],
+            image_count: (
+                imagesByVisit.get(visit.visit_id) || []
+            ).length
+        }));
+
+        // ========================================
+        // RESPONSE
+        // ========================================
 
         return res.status(200).json({
+
             success: true,
+
             pagination: {
                 total,
                 page: currentPage,
                 limit: pageLimit,
                 total_pages: Math.ceil(total / pageLimit)
             },
-            visits: visitsResult.rows
+
+            visits
+
         });
 
     } catch (error) {
-        console.error("Employee visit history error:", error);
+
+        console.error(
+            "Employee visit history error:",
+            error
+        );
 
         return res.status(500).json({
             success: false,
-            message: "Failed to fetch visit history."
+            message: "Failed to fetch visit history.",
+            error: error.message
+        });
+    }
+});
+// ============================================
+// INDIVIDUAL VISIT DETAILS
+// GET /api/employees/visits/:visitId
+// ============================================
+
+router.get("/visits/:visitId", employeeAuth, async (req, res) => {
+    try {
+
+        const employeeId = req.user.id;
+        const companyId = req.user.company_id;
+        const visitId = req.params.visitId;
+
+        if (!isUUID(visitId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid visit ID."
+            });
+        }
+
+        // ========================================
+        // FETCH COMPLETE VISIT
+        // ========================================
+
+        const visitResult = await pool.query(
+            `
+            SELECT
+
+                v.id AS visit_id,
+                v.company_id,
+                v.employee_id,
+                v.assignment_id,
+                v.target_id,
+
+                v.visit_type,
+                v.status,
+                v.verification_status,
+
+                v.captured_latitude,
+                v.captured_longitude,
+                v.gps_accuracy_meters,
+                v.distance_from_target_meters,
+
+                v.location_captured_at,
+                v.started_at,
+                v.completed_at,
+                v.created_at,
+
+                t.target_name,
+                t.address,
+                t.category_id,
+                t.city_id,
+                t.latitude AS target_latitude,
+                t.longitude AS target_longitude,
+                t.allowed_radius,
+                t.approval_status AS target_approval_status,
+
+                city.city_name,
+
+                c.id AS campaign_id,
+                c.name AS campaign_name,
+
+                r.interest_level,
+                r.marketing_rating,
+                r.contact_person_met,
+                r.existing_solution,
+                r.discussion_details,
+                r.employee_remarks,
+                r.demo_required,
+                r.followup_required,
+                r.followup_date,
+                r.submitted_at AS report_submitted_at
+
+            FROM target_visits v
+
+            JOIN targets t
+                ON t.id = v.target_id
+               AND t.company_id = v.company_id
+
+            LEFT JOIN cities city
+                ON city.id = t.city_id
+
+            LEFT JOIN target_assignments a
+                ON a.id = v.assignment_id
+               AND a.company_id = v.company_id
+
+            LEFT JOIN campaigns c
+                ON c.id = a.campaign_id
+               AND c.company_id = v.company_id
+
+            LEFT JOIN target_visit_reports r
+                ON r.visit_id = v.id
+
+            WHERE
+                v.id = $1
+                AND v.company_id = $2
+                AND v.employee_id = $3
+
+            LIMIT 1
+            `,
+            [
+                visitId,
+                companyId,
+                employeeId
+            ]
+        );
+
+        if (visitResult.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Visit not found."
+            });
+        }
+
+        const visit = visitResult.rows[0];
+
+        // ========================================
+        // FETCH CONTACTS AND PHOTOS
+        // ========================================
+
+        const [
+            contactsResult,
+            imagesResult
+        ] = await Promise.all([
+
+            pool.query(
+                `
+                SELECT
+                    id,
+                    contact_name,
+                    designation,
+                    phone,
+                    email,
+                    is_primary
+
+                FROM target_contacts
+
+                WHERE target_id = $1
+
+                ORDER BY
+                    is_primary DESC,
+                    created_at DESC
+                `,
+                [visit.target_id]
+            ),
+
+            pool.query(
+                `
+                SELECT
+                    id,
+                    visit_id,
+                    object_key,
+                    bucket_name,
+                    original_filename,
+                    content_type,
+                    file_size,
+                    image_category,
+                    uploaded_at
+
+                FROM target_visit_images
+
+                WHERE visit_id = $1
+
+                ORDER BY uploaded_at DESC
+                `,
+                [visitId]
+            )
+
+        ]);
+
+        // ========================================
+        // GENERATE MINIO IMAGE URLS
+        // ========================================
+
+        const images = await addSignedImageUrls(
+            imagesResult.rows
+        );
+
+        // ========================================
+        // RESPONSE
+        // ========================================
+
+        return res.status(200).json({
+
+            success: true,
+
+            visit,
+
+            target_contacts: contactsResult.rows,
+
+            images,
+
+            image_count: images.length
+
+        });
+
+    } catch (error) {
+
+        console.error(
+            "Employee visit details error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch visit details.",
+            error: error.message
         });
     }
 });
@@ -1402,8 +1845,10 @@ router.post("/assignments/:id/complete-visit", async (req, res) => {
 // POST /api/employee/visits/unplanned
 // ============================================
 
+
 router.post("/visits/unplanned", async (req, res) => {
     const client = await pool.connect();
+    let transactionStarted = false;
 
     try {
         const employeeId = req.user.id;
@@ -1411,6 +1856,7 @@ router.post("/visits/unplanned", async (req, res) => {
 
         const {
             target,
+            campaign_id,
             latitude,
             longitude,
             gps_accuracy_meters,
@@ -1430,6 +1876,13 @@ router.post("/visits/unplanned", async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: "Target name and category are required."
+            });
+        }
+
+        if (!campaign_id) {
+            return res.status(400).json({
+                success: false,
+                message: "Please select a campaign."
             });
         }
 
@@ -1473,6 +1926,28 @@ router.post("/visits/unplanned", async (req, res) => {
         }
 
         await client.query("BEGIN");
+        transactionStarted = true;
+
+        // ----------------------------
+        // Verify selected campaign
+        // ----------------------------
+
+        const campaignResult = await client.query(
+            `
+            SELECT id
+            FROM campaigns
+            WHERE id = $1
+              AND company_id = $2
+            `,
+            [campaign_id, companyId]
+        );
+
+        if (campaignResult.rows.length === 0) {
+            throw Object.assign(
+                new Error("Invalid campaign selected."),
+                { statusCode: 400 }
+            );
+        }
 
         // ----------------------------
         // Verify category belongs to company
@@ -1490,12 +1965,10 @@ router.post("/visits/unplanned", async (req, res) => {
         );
 
         if (categoryResult.rows.length === 0) {
-            await client.query("ROLLBACK");
-
-            return res.status(400).json({
-                success: false,
-                message: "Invalid or inactive target category."
-            });
+            throw Object.assign(
+                new Error("Invalid or inactive target category."),
+                { statusCode: 400 }
+            );
         }
 
         // ----------------------------
@@ -1514,12 +1987,10 @@ router.post("/visits/unplanned", async (req, res) => {
             );
 
             if (cityResult.rows.length === 0) {
-                await client.query("ROLLBACK");
-
-                return res.status(400).json({
-                    success: false,
-                    message: "Invalid city."
-                });
+                throw Object.assign(
+                    new Error("Invalid city."),
+                    { statusCode: 400 }
+                );
             }
         }
 
@@ -1544,7 +2015,7 @@ router.post("/visits/unplanned", async (req, res) => {
             VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7,
-                'PENDING',
+                 'APPROVED',
                 'EMPLOYEE',
                 $8
             )
@@ -1603,13 +2074,48 @@ router.post("/visits/unplanned", async (req, res) => {
         }
 
         // ----------------------------
+        // Assign target to selected campaign
+        // ----------------------------
+
+        const assignmentResult = await client.query(
+            `
+            INSERT INTO target_assignments (
+                company_id,
+                campaign_id,
+                target_id,
+                team_id,
+                employee_id,
+                assigned_by,
+                scheduled_date,
+                scheduled_order,
+                status,
+                instructions
+            )
+            VALUES (
+                $1, $2, $3, NULL, $4, $5,
+                CURRENT_DATE, NULL,
+                'ASSIGNED',
+                $6
+            )
+            RETURNING *
+            `,
+            [
+                companyId,
+                campaign_id,
+                newTarget.id,
+                employeeId,
+                employeeId,
+                "Employee-submitted unplanned target"
+            ]
+        );
+
+        const assignment = assignmentResult.rows[0];
+
+        // ----------------------------
         // Create unplanned visit
         // ----------------------------
 
-        // New employee-created targets always need management
-        // approval. Their GPS position is proposed, not verified.
-
-        const visitResult = await client.query(
+const visitResult = await client.query(
     `
     INSERT INTO target_visits (
         company_id,
@@ -1647,7 +2153,8 @@ router.post("/visits/unplanned", async (req, res) => {
     ]
 );
 
-        const visit = visitResult.rows[0];
+const visit = visitResult.rows[0];
+
 
         // ----------------------------
         // Save visit report
@@ -1655,11 +2162,16 @@ router.post("/visits/unplanned", async (req, res) => {
 
         await insertVisitReport(client, visit.id, report);
 
+        // ----------------------------
+        // Commit transaction
+        // ----------------------------
+
         await client.query("COMMIT");
+        transactionStarted = false;
 
         return res.status(201).json({
             success: true,
-            message: "Unlisted target and visit submitted successfully. Awaiting management approval.",
+            message: "Unlisted target assigned to campaign and visit submitted successfully. Awaiting management approval.",
 
             target: {
                 id: newTarget.id,
@@ -1668,8 +2180,18 @@ router.post("/visits/unplanned", async (req, res) => {
                 created_source: newTarget.created_source
             },
 
+            assignment: {
+                id: assignment.id,
+                campaign_id: assignment.campaign_id,
+                target_id: assignment.target_id,
+                employee_id: assignment.employee_id,
+                scheduled_date: assignment.scheduled_date,
+                status: assignment.status
+            },
+
             visit: {
                 id: visit.id,
+                assignment_id: visit.assignment_id,
                 visit_type: visit.visit_type,
                 status: visit.status,
                 verification_status: visit.verification_status
@@ -1677,17 +2199,22 @@ router.post("/visits/unplanned", async (req, res) => {
         });
 
     } catch (error) {
-        await client.query("ROLLBACK");
+        if (transactionStarted) {
+            await client.query("ROLLBACK");
+        }
 
         console.error("Unplanned visit submission error:", error);
 
-        return res.status(500).json({
+        return res.status(error.statusCode || 500).json({
             success: false,
-            message: "Failed to submit unplanned visit."
+            message: error.statusCode
+                ? error.message
+                : "Failed to submit unplanned visit."
         });
 
     } finally {
         client.release();
     }
 });
+
 module.exports = router;

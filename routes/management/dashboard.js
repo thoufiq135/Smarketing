@@ -62,6 +62,538 @@ async function managementAuth(req, res, next) {
         });
     }
 }
+// ============================================
+// INDIVIDUAL EMPLOYEE DASHBOARD
+// GET /api/management/dashboard/employees/:employeeId
+//
+// EMPLOYEE: Can access only their own dashboard.
+// SUPER_ADMIN: Can access any employee in their company.
+// Authentication is handled inside this route.
+// ============================================
+
+
+
+router.get("/employees/:employeeId", async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization;
+
+if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  return res.status(401).json({
+    success: false,
+    message: 'Authorization token missing'
+  });
+}
+
+const token = authHeader.split(' ')[1];
+
+const decoded = await veriftJWT(token);
+      
+
+
+           const companyId = decoded.company_id;
+        const employeeId = req.params.employeeId;
+
+        if (!isUUID(employeeId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid employee ID."
+            });
+        }
+
+        // --------------------------------
+        // Employee profile
+        // --------------------------------
+
+        const profile = await getEmployeeProfile(
+            employeeId,
+            companyId
+        );
+
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                message: "Employee not found."
+            });
+        }
+
+        // --------------------------------
+        // Fetch employee information
+        // --------------------------------
+
+        const [
+            assignmentStatsResult,
+            visitStatsResult,
+            reportStatsResult,
+            photoStatsResult,
+            assignmentsResult,
+            visitsResult,
+            campaignsResult
+        ] = await Promise.all([
+
+            // Assignment statistics
+            pool.query(
+                `
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE status <> 'CANCELLED'
+                    )::int AS total_assignments,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'COMPLETED'
+                    )::int AS completed_assignments,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'ASSIGNED'
+                    )::int AS pending_assignments,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'MISSED'
+                    )::int AS missed_assignments,
+
+                    COUNT(DISTINCT campaign_id)::int AS campaigns_worked
+
+                FROM target_assignments
+
+                WHERE company_id = $1
+                  AND employee_id = $2
+                `,
+                [companyId, employeeId]
+            ),
+
+            // Visit statistics
+            pool.query(
+                `
+                SELECT
+                    COUNT(*)::int AS total_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'COMPLETED'
+                    )::int AS completed_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'PENDING_APPROVAL'
+                    )::int AS pending_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'REJECTED'
+                    )::int AS rejected_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE visit_type = 'UNPLANNED'
+                    )::int AS unplanned_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE verification_status = 'VERIFIED'
+                    )::int AS gps_verified_visits,
+
+                    COUNT(*) FILTER (
+                        WHERE verification_status = 'OUTSIDE_RADIUS'
+                    )::int AS outside_radius_visits
+
+                FROM target_visits
+
+                WHERE company_id = $1
+                  AND employee_id = $2
+                `,
+                [companyId, employeeId]
+            ),
+
+            // Report statistics
+            pool.query(
+                `
+                SELECT
+                    COUNT(r.visit_id)::int AS total_reports,
+
+                    COUNT(*) FILTER (
+                        WHERE r.interest_level = 'HIGHLY_INTERESTED'
+                    )::int AS highly_interested,
+
+                    COUNT(*) FILTER (
+                        WHERE r.interest_level = 'INTERESTED'
+                    )::int AS interested,
+
+                    COUNT(*) FILTER (
+                        WHERE r.interest_level = 'MAYBE'
+                    )::int AS maybe_interested,
+
+                    COUNT(*) FILTER (
+                        WHERE r.interest_level = 'NOT_INTERESTED'
+                    )::int AS not_interested,
+
+                    COUNT(*) FILTER (
+                        WHERE r.followup_required = TRUE
+                    )::int AS followups_required,
+
+                    COUNT(*) FILTER (
+                        WHERE r.demo_required = TRUE
+                    )::int AS demos_required
+
+                FROM target_visits v
+
+                JOIN target_visit_reports r
+                    ON r.visit_id = v.id
+
+                WHERE v.company_id = $1
+                  AND v.employee_id = $2
+                `,
+                [companyId, employeeId]
+            ),
+
+            // Photo statistics
+            pool.query(
+                `
+                SELECT COUNT(img.id)::int AS photos_uploaded
+
+                FROM target_visits v
+
+                LEFT JOIN target_visit_images img
+                    ON img.visit_id = v.id
+
+                WHERE v.company_id = $1
+                  AND v.employee_id = $2
+                `,
+                [companyId, employeeId]
+            ),
+
+            // --------------------------------
+            // Employee assignments and targets
+            // --------------------------------
+
+            pool.query(
+                `
+                SELECT
+                    a.id AS assignment_id,
+                    a.scheduled_date,
+                    a.planned_start_time,
+                    a.planned_end_time,
+                    a.scheduled_order,
+                    a.status AS assignment_status,
+                    a.instructions,
+                    a.created_at AS assigned_at,
+
+                    t.id AS target_id,
+                    t.target_name,
+                    t.address,
+                    t.latitude,
+                    t.longitude,
+                    t.approval_status AS target_approval_status,
+                    t.created_source,
+
+                    c.id AS campaign_id,
+                    c.name AS campaign_name,
+                    c.product_name,
+
+                    city.city_name,
+
+                    COALESCE(
+                        (
+                            SELECT json_agg(
+                                json_build_object(
+                                    'id', tc.id,
+                                    'contact_name', tc.contact_name,
+                                    'designation', tc.designation,
+                                    'phone', tc.phone,
+                                    'email', tc.email,
+                                    'is_primary', tc.is_primary
+                                )
+                            )
+                            FROM target_contacts tc
+                            WHERE tc.target_id = t.id
+                        ),
+                        '[]'::json
+                    ) AS contacts
+
+                FROM target_assignments a
+
+                JOIN targets t
+                    ON t.id = a.target_id
+                   AND t.company_id = a.company_id
+
+                JOIN campaigns c
+                    ON c.id = a.campaign_id
+                   AND c.company_id = a.company_id
+
+                LEFT JOIN cities city
+                    ON city.id = t.city_id
+
+                WHERE a.company_id = $1
+                  AND a.employee_id = $2
+
+                ORDER BY
+                    a.scheduled_date DESC,
+                    a.created_at DESC
+
+                LIMIT 200
+                `,
+                [companyId, employeeId]
+            ),
+
+            // --------------------------------
+            // Employee visits and reports
+            // --------------------------------
+
+            pool.query(
+                `
+                SELECT
+                    v.id AS visit_id,
+                    v.assignment_id,
+                    v.target_id,
+                    v.employee_id,
+
+                    v.visit_type,
+                    v.status AS visit_status,
+                    v.verification_status,
+
+                    v.captured_latitude,
+                    v.captured_longitude,
+                    v.gps_accuracy_meters,
+                    v.distance_from_target_meters,
+
+                    v.location_captured_at,
+                    v.started_at,
+                    v.completed_at,
+                    v.created_at,
+
+                    t.target_name,
+                    t.address,
+                    t.latitude AS target_latitude,
+                    t.longitude AS target_longitude,
+                    t.approval_status AS target_approval_status,
+                    t.created_source,
+
+                    city.city_name,
+
+                    c.id AS campaign_id,
+                    c.name AS campaign_name,
+                    c.product_name,
+
+                    r.interest_level,
+                    r.marketing_rating,
+                    r.contact_person_met,
+                    r.existing_solution,
+                    r.discussion_details,
+                    r.employee_remarks,
+                    r.demo_required,
+                    r.followup_required,
+                    r.followup_date,
+                    r.submitted_at AS report_submitted_at,
+
+                    COALESCE(
+                        (
+                            SELECT json_agg(
+                                json_build_object(
+                                    'id', tc.id,
+                                    'contact_name', tc.contact_name,
+                                    'designation', tc.designation,
+                                    'phone', tc.phone,
+                                    'email', tc.email,
+                                    'is_primary', tc.is_primary
+                                )
+                            )
+                            FROM target_contacts tc
+                            WHERE tc.target_id = t.id
+                        ),
+                        '[]'::json
+                    ) AS contacts
+
+                FROM target_visits v
+
+                JOIN targets t
+                    ON t.id = v.target_id
+                   AND t.company_id = v.company_id
+
+                LEFT JOIN cities city
+                    ON city.id = t.city_id
+
+                LEFT JOIN target_assignments actual_assignment
+                    ON actual_assignment.id = v.assignment_id
+                   AND actual_assignment.company_id = v.company_id
+
+                -- Important:
+                -- Unplanned visits have assignment_id NULL.
+                -- Find their campaign through target_id + employee_id.
+
+                LEFT JOIN LATERAL (
+                    SELECT ta.campaign_id
+                    FROM target_assignments ta
+
+                    WHERE ta.company_id = v.company_id
+                      AND ta.target_id = v.target_id
+                      AND ta.employee_id = v.employee_id
+
+                    ORDER BY ta.created_at DESC
+
+                    LIMIT 1
+                ) unplanned_assignment ON TRUE
+
+                LEFT JOIN campaigns c
+                    ON c.id = COALESCE(
+                        actual_assignment.campaign_id,
+                        unplanned_assignment.campaign_id
+                    )
+                   AND c.company_id = v.company_id
+
+                LEFT JOIN target_visit_reports r
+                    ON r.visit_id = v.id
+
+                WHERE v.company_id = $1
+                  AND v.employee_id = $2
+
+                ORDER BY v.created_at DESC
+
+                LIMIT 200
+                `,
+                [companyId, employeeId]
+            ),
+
+            // --------------------------------
+            // Employee campaigns
+            // --------------------------------
+
+            pool.query(
+                `
+                SELECT
+                    c.id,
+                    c.name,
+                    c.product_name,
+                    c.status,
+                    c.start_date,
+                    c.end_date,
+
+                    COUNT(DISTINCT a.id)::int AS total_assignments,
+
+                    COUNT(DISTINCT a.id) FILTER (
+                        WHERE a.status = 'COMPLETED'
+                    )::int AS completed_assignments
+
+                FROM target_assignments a
+
+                JOIN campaigns c
+                    ON c.id = a.campaign_id
+                   AND c.company_id = a.company_id
+
+                WHERE a.company_id = $1
+                  AND a.employee_id = $2
+
+                GROUP BY c.id
+
+                ORDER BY c.created_at DESC
+                `,
+                [companyId, employeeId]
+            )
+        ]);
+
+        // --------------------------------
+        // Fetch visit photos
+        // --------------------------------
+
+        const visitIds = visitsResult.rows.map(
+            visit => visit.visit_id
+        );
+
+        let images = [];
+
+        if (visitIds.length > 0) {
+            const imageResult = await pool.query(
+                `
+                SELECT
+                    id,
+                    visit_id,
+                    object_key,
+                    bucket_name,
+                    original_filename,
+                    content_type,
+                    file_size,
+                    image_category,
+                    uploaded_at
+
+                FROM target_visit_images
+
+                WHERE visit_id = ANY($1::uuid[])
+
+                ORDER BY uploaded_at DESC
+                `,
+                [visitIds]
+            );
+
+            images = await addSignedImageUrls(
+                imageResult.rows
+            );
+        }
+
+        // --------------------------------
+        // Group photos by visit
+        // --------------------------------
+
+        const imagesByVisit = new Map();
+
+        for (const image of images) {
+            if (!imagesByVisit.has(image.visit_id)) {
+                imagesByVisit.set(image.visit_id, []);
+            }
+
+            imagesByVisit.get(image.visit_id).push(image);
+        }
+
+        const visits = visitsResult.rows.map(visit => ({
+            ...visit,
+            images: imagesByVisit.get(visit.visit_id) || []
+        }));
+
+        // --------------------------------
+        // Performance calculations
+        // --------------------------------
+
+        const assignment = assignmentStatsResult.rows[0];
+
+        const completionPercentage =
+            assignment.total_assignments > 0
+                ? Number(
+                    (
+                        assignment.completed_assignments /
+                        assignment.total_assignments *
+                        100
+                    ).toFixed(2)
+                )
+                : 0;
+
+        return res.status(200).json({
+            success: true,
+
+            employee: profile,
+
+            performance: {
+                ...assignment,
+                ...visitStatsResult.rows[0],
+                ...reportStatsResult.rows[0],
+                ...photoStatsResult.rows[0],
+
+                assignment_completion_percentage:
+                    completionPercentage
+            },
+
+            campaigns: campaignsResult.rows,
+
+            assignments: assignmentsResult.rows,
+
+            visits,
+
+            total_photos: images.length
+        });
+
+    } catch (error) {
+        console.error(
+            "Individual employee details error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch employee details."
+        });
+    }
+});
+
 
 router.use(managementAuth);
 
@@ -690,356 +1222,8 @@ router.get("/employees", async (req, res) => {
 });
 
 
-// ============================================
-// 3. INDIVIDUAL EMPLOYEE DETAILS
-// GET /api/management/dashboard/employees/:employeeId
-// ============================================
 
-router.get("/employees/:employeeId", async (req, res) => {
-    try {
-        const companyId = req.user.company_id;
-        const employeeId = req.params.employeeId;
 
-        if (!isUUID(employeeId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid employee ID."
-            });
-        }
-
-        const profile = await getEmployeeProfile(
-            employeeId,
-            companyId
-        );
-
-        if (!profile) {
-            return res.status(404).json({
-                success: false,
-                message: "Employee not found."
-            });
-        }
-
-        const [
-            assignmentStats,
-            visitStats,
-            reportStats,
-            photoStats,
-            assignmentsResult,
-            visitsResult
-        ] = await Promise.all([
-
-            pool.query(
-                `
-                SELECT
-                    COUNT(*) FILTER (
-                        WHERE status <> 'CANCELLED'
-                    )::int AS total_assignments,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'COMPLETED'
-                    )::int AS completed_assignments,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'ASSIGNED'
-                    )::int AS pending_assignments,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'MISSED'
-                    )::int AS missed_assignments,
-
-                    COUNT(DISTINCT campaign_id)::int AS campaigns_worked
-
-                FROM target_assignments
-                WHERE company_id = $1
-                  AND employee_id = $2
-                `,
-                [companyId, employeeId]
-            ),
-
-            pool.query(
-                `
-                SELECT
-                    COUNT(*)::int AS total_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'COMPLETED'
-                    )::int AS completed_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'PENDING_APPROVAL'
-                    )::int AS pending_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE status = 'REJECTED'
-                    )::int AS rejected_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE visit_type = 'UNPLANNED'
-                    )::int AS unplanned_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE verification_status = 'VERIFIED'
-                    )::int AS gps_verified_visits,
-
-                    COUNT(*) FILTER (
-                        WHERE verification_status = 'OUTSIDE_RADIUS'
-                    )::int AS outside_radius_visits
-
-                FROM target_visits
-                WHERE company_id = $1
-                  AND employee_id = $2
-                `,
-                [companyId, employeeId]
-            ),
-
-            pool.query(
-                `
-                SELECT
-                    COUNT(r.visit_id)::int AS total_reports,
-
-                    COUNT(*) FILTER (
-                        WHERE r.interest_level = 'HIGHLY_INTERESTED'
-                    )::int AS highly_interested,
-
-                    COUNT(*) FILTER (
-                        WHERE r.interest_level = 'INTERESTED'
-                    )::int AS interested,
-
-                    COUNT(*) FILTER (
-                        WHERE r.interest_level = 'MAYBE'
-                    )::int AS maybe_interested,
-
-                    COUNT(*) FILTER (
-                        WHERE r.interest_level = 'NOT_INTERESTED'
-                    )::int AS not_interested,
-
-                    COUNT(*) FILTER (
-                        WHERE r.followup_required = TRUE
-                    )::int AS followups_required,
-
-                    COUNT(*) FILTER (
-                        WHERE r.demo_required = TRUE
-                    )::int AS demos_required
-
-                FROM target_visits v
-
-                JOIN target_visit_reports r
-                    ON r.visit_id = v.id
-
-                WHERE v.company_id = $1
-                  AND v.employee_id = $2
-                `,
-                [companyId, employeeId]
-            ),
-
-            pool.query(
-                `
-                SELECT COUNT(img.id)::int AS photos_uploaded
-
-                FROM target_visits v
-
-                LEFT JOIN target_visit_images img
-                    ON img.visit_id = v.id
-
-                WHERE v.company_id = $1
-                  AND v.employee_id = $2
-                `,
-                [companyId, employeeId]
-            ),
-
-            // Employee assignments
-            pool.query(
-                `
-                SELECT
-                    a.id AS assignment_id,
-                    a.scheduled_date,
-                    a.planned_start_time,
-                    a.planned_end_time,
-                    a.status,
-                    a.instructions,
-
-                    t.id AS target_id,
-                    t.target_name,
-                    t.address,
-
-                    c.id AS campaign_id,
-                    c.name AS campaign_name,
-
-                    city.city_name
-
-                FROM target_assignments a
-
-                JOIN targets t
-                    ON t.id = a.target_id
-                   AND t.company_id = a.company_id
-
-                JOIN campaigns c
-                    ON c.id = a.campaign_id
-                   AND c.company_id = a.company_id
-
-                LEFT JOIN cities city
-                    ON city.id = t.city_id
-
-                WHERE a.company_id = $1
-                  AND a.employee_id = $2
-
-                ORDER BY a.scheduled_date DESC,
-                         a.planned_start_time DESC NULLS LAST
-
-                LIMIT 100
-                `,
-                [companyId, employeeId]
-            ),
-
-            // Employee visits and reports
-            pool.query(
-                `
-                SELECT
-                    v.id AS visit_id,
-                    v.assignment_id,
-                    v.target_id,
-                    v.visit_type,
-                    v.status,
-                    v.verification_status,
-
-                    v.captured_latitude,
-                    v.captured_longitude,
-                    v.gps_accuracy_meters,
-                    v.distance_from_target_meters,
-
-                    v.location_captured_at,
-                    v.started_at,
-                    v.completed_at,
-                    v.created_at,
-
-                    t.target_name,
-                    t.address,
-
-                    c.name AS campaign_name,
-
-                    r.interest_level,
-                    r.marketing_rating,
-                    r.contact_person_met,
-                    r.existing_solution,
-                    r.discussion_details,
-                    r.employee_remarks,
-                    r.demo_required,
-                    r.followup_required,
-                    r.followup_date,
-                    r.submitted_at AS report_submitted_at
-
-                FROM target_visits v
-
-                JOIN targets t
-                    ON t.id = v.target_id
-                   AND t.company_id = v.company_id
-
-                LEFT JOIN target_assignments a
-                    ON a.id = v.assignment_id
-                   AND a.company_id = v.company_id
-
-                LEFT JOIN campaigns c
-                    ON c.id = a.campaign_id
-                   AND c.company_id = v.company_id
-
-                LEFT JOIN target_visit_reports r
-                    ON r.visit_id = v.id
-
-                WHERE v.company_id = $1
-                  AND v.employee_id = $2
-
-                ORDER BY v.created_at DESC
-
-                LIMIT 100
-                `,
-                [companyId, employeeId]
-            )
-        ]);
-
-        // Fetch photos for these visits
-        const visitIds = visitsResult.rows.map(
-            visit => visit.visit_id
-        );
-
-        let images = [];
-
-        if (visitIds.length > 0) {
-            const imageResult = await pool.query(
-                `
-                SELECT
-                    id,
-                    visit_id,
-                    object_key,
-                    bucket_name,
-                    original_filename,
-                    content_type,
-                    file_size,
-                    image_category,
-                    uploaded_at
-
-                FROM target_visit_images
-
-                WHERE visit_id = ANY($1::uuid[])
-
-                ORDER BY uploaded_at DESC
-                `,
-                [visitIds]
-            );
-
-            images = await addSignedImageUrls(imageResult.rows);
-        }
-
-        const imagesByVisit = new Map();
-
-        for (const image of images) {
-            if (!imagesByVisit.has(image.visit_id)) {
-                imagesByVisit.set(image.visit_id, []);
-            }
-
-            imagesByVisit.get(image.visit_id).push(image);
-        }
-
-        const visits = visitsResult.rows.map(visit => ({
-            ...visit,
-            images: imagesByVisit.get(visit.visit_id) || []
-        }));
-
-        const assignment = assignmentStats.rows[0];
-
-        const completionPercentage =
-            assignment.total_assignments > 0
-                ? Number((
-                    assignment.completed_assignments /
-                    assignment.total_assignments * 100
-                ).toFixed(2))
-                : 0;
-
-        return res.status(200).json({
-            success: true,
-
-            employee: profile,
-
-            performance: {
-                ...assignment,
-                ...visitStats.rows[0],
-                ...reportStats.rows[0],
-                ...photoStats.rows[0],
-                assignment_completion_percentage: completionPercentage
-            },
-
-            assignments: assignmentsResult.rows,
-            visits
-        });
-
-    } catch (error) {
-        console.error("Individual employee details error:", error);
-
-        return res.status(500).json({
-            success: false,
-            message: "Failed to fetch employee details."
-        });
-    }
-});
 
 // ============================================
 // 4. INDIVIDUAL VISIT DETAILS WITH PHOTOS

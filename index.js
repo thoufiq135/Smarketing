@@ -37,10 +37,10 @@ app.use("/campagin",campaign)
 app.use("/cities",cities)
 app.use("/employees",employees)
 app.use("/Mcities",Mcities)
-app.use("/api/targets", targetsRoutes);
-app.use("/api/target-categories", targetCategoriesRoutes);
-app.use("/api/targets", targetContactsRoutes);
-app.use("/api/target-assignments", targetAssignmentsRoutes);
+app.use("/targets", targetsRoutes);
+app.use("/target-categories", targetCategoriesRoutes);
+app.use("/targets", targetContactsRoutes);
+app.use("/target-assignments", targetAssignmentsRoutes);
 app.use("/employees",employee)
 app.use("/dashboard",dashboard)
 app.use("/createCity",createCity)

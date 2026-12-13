@@ -3,6 +3,11 @@ const router = express.Router();
 
 const { veriftJWT } = require("../../auth/jwt");
 const { pool } = require("../../DB/psql");
+const UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const isUUID = (value) => {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+};
 async function authenticate(req, res) {
     const authHeader = req.headers.authorization;
 
@@ -135,7 +140,7 @@ console.log("came to post")
         }
 console.log("inserting data")
         // 6. Create Campaign
-     const result = await pool.query(
+    const result = await pool.query(
     `INSERT INTO campaigns (
         company_id,
         name,
@@ -161,12 +166,19 @@ console.log("inserting data")
 );
 
 const campaign = result.rows[0];
-if(!campaign){
+
+if (!campaign) {
     return res.status(400).json({
-        status:"fail",message:"error with DB"
-    })
+        status: "fail",
+        message: "error with DB"
+    });
 }
-res.status(201).json({status:"Success",message:"added new capign"})
+
+return res.status(201).json({
+    status: "Success",
+    message: "added new capign",
+    data: campaign
+});
     } catch (error) {
 
         console.error("CREATE CAMPAIGN ERROR:", error);
@@ -447,279 +459,215 @@ router.delete("/:id", async (req, res) => {
         });
     }
 });
+
 router.get("/", async (req, res) => {
     try {
-        // 1. Verify JWT
-        const authHeader = req.headers.authorization;
+        const user = await authenticate(req, res);
+        if (!user) return;
 
-        if (!authHeader?.startsWith("Bearer ")) {
-            return res.status(401).json({
-                success: false,
-                message: "Authorization token required"
-            });
-        }
-
-        let token_data;
-
-        try {
-            token_data = await veriftJWT(authHeader.split(" ")[1]);
-        } catch (error) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid or expired token"
-            });
-        }
-
-        if (!token_data?.id || !token_data?.company_id) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid user information"
-            });
-        }
-
-        // 2. Query parameters
         const {
-            search,
             status,
+            city_id,
+            employee_id,
             product_name,
-            start_from,
-            start_to,
-            end_from,
-            end_to,
-            created_from,
-            created_to,
-            sort_by = "created_at",
-            sort_order = "DESC",
+            search,
+            date_from,
+            date_to,
             page = 1,
             limit = 10
         } = req.query;
 
-        // 3. Pagination validation
-        const currentPage = Math.max(parseInt(page, 10) || 1, 1);
+        const uuidRegex =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (city_id && !uuidRegex.test(city_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid city ID"
+            });
+        }
+
+        if (employee_id && !uuidRegex.test(employee_id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid employee ID"
+            });
+        }
+
+        const allowedStatuses = [
+            "DRAFT",
+            "ACTIVE",
+            "PAUSED",
+            "COMPLETED",
+            "CANCELLED"
+        ];
+
+        if (status && !allowedStatuses.includes(status.toUpperCase())) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid campaign status"
+            });
+        }
+
+        const currentPage = Math.max(parseInt(page) || 1, 1);
         const pageLimit = Math.min(
-            Math.max(parseInt(limit, 10) || 10, 1),
+            Math.max(parseInt(limit) || 10, 1),
             100
         );
-
         const offset = (currentPage - 1) * pageLimit;
 
-        // 4. Allowed sorting columns
-        const allowedSortColumns = [
-            "name",
-            "product_name",
-            "start_date",
-            "end_date",
-            "status",
-            "created_at"
-        ];
+        const values = [user.company_id];
+        const conditions = ["c.company_id = $1"];
 
-        const sortColumn = allowedSortColumns.includes(sort_by)
-            ? sort_by
-            : "created_at";
-
-        const sortDirection =
-            String(sort_order).toUpperCase() === "ASC" ? "ASC" : "DESC";
-
-        // 5. Date validation
-        const validateDate = (date) => {
-            if (!date) return true;
-
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-                return false;
-            }
-
-            const parsed = new Date(`${date}T00:00:00Z`);
-
-            return (
-                !Number.isNaN(parsed.getTime()) &&
-                parsed.toISOString().slice(0, 10) === date
-            );
-        };
-
-        const dateFilters = [
-            start_from,
-            start_to,
-            end_from,
-            end_to,
-            created_from,
-            created_to
-        ];
-
-        if (dateFilters.some(date => !validateDate(date))) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid date. Use YYYY-MM-DD format."
-            });
-        }
-
-        if (
-            start_from && start_to && start_from > start_to ||
-            end_from && end_to && end_from > end_to ||
-            created_from && created_to && created_from > created_to
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: "From date cannot be after to date"
-            });
-        }
-
-        // 6. Build filters
-        const conditions = [];
-        const values = [];
-
-        const addFilter = (condition, value) => {
+        const addFilter = (sql, value) => {
             values.push(value);
-            conditions.push(
-                condition.replace("?", `$${values.length}`)
-            );
+            conditions.push(sql.replace("?", `$${values.length}`));
         };
 
-        // Always restrict to logged-in company
-        addFilter("company_id = ?", token_data.company_id);
-
-        // Search campaign name, description and product
-        if (search?.trim()) {
-            values.push(`%${search.trim()}%`);
-
-            const index = values.length;
-
-            conditions.push(`
-                (
-                    name ILIKE $${index}
-                    OR description ILIKE $${index}
-                    OR product_name ILIKE $${index}
-                )
-            `);
-        }
-
-        // Multiple status filtering
         if (status) {
-            const statuses = status
-                .split(",")
-                .map(s => s.trim().toUpperCase())
-                .filter(Boolean);
+            addFilter("c.status = ?", status.toUpperCase());
+        }
 
-            const allowedStatuses = [
-                "DRAFT",
-                "ACTIVE",
-                "PAUSED",
-                "COMPLETED",
-                "CANCELLED"
-            ];
+        if (city_id) {
+            addFilter(
+                `EXISTS (
+                    SELECT 1
+                    FROM campaign_cities cc
+                    WHERE cc.campaign_id = c.id
+                    AND cc.city_id = ?
+                )`,
+                city_id
+            );
+        }
 
-            if (
-                statuses.length === 0 ||
-                statuses.some(s => !allowedStatuses.includes(s))
-            ) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Invalid campaign status filter"
-                });
-            }
+        if (employee_id) {
+            addFilter(
+                `EXISTS (
+                    SELECT 1
+                    FROM campaign_cities cc
+                    INNER JOIN campaign_city_employees cce
+                        ON cce.campaign_city_id = cc.id
+                    WHERE cc.campaign_id = c.id
+                    AND cce.employee_id = ?
+                    AND cce.status = 'ACTIVE'
+                )`,
+                employee_id
+            );
+        }
 
-            values.push(statuses);
+        if (product_name) {
+            addFilter(
+                "c.product_name ILIKE ?",
+                `%${product_name}%`
+            );
+        }
 
+        if (search) {
+            addFilter(
+                `(
+                    c.name ILIKE ?
+                    OR c.product_name ILIKE ?
+                    OR COALESCE(c.description, '') ILIKE ?
+                )`,
+                `%${search}%`
+            );
+
+            // Replace the three placeholders with separate values.
+            values.pop();
+            conditions.pop();
+
+            values.push(
+                `%${search}%`,
+                `%${search}%`,
+                `%${search}%`
+            );
+
+            const n = values.length;
             conditions.push(
-                `status = ANY($${values.length}::text[])`
+                `(c.name ILIKE $${n - 2}
+                  OR c.product_name ILIKE $${n - 1}
+                  OR COALESCE(c.description, '') ILIKE $${n})`
             );
         }
 
-        // Product name
-        if (product_name?.trim()) {
-            addFilter(
-                "product_name ILIKE ?",
-                `%${product_name.trim()}%`
-            );
+        if (date_from) {
+            addFilter("c.end_date >= ?::date", date_from);
         }
 
-        // Campaign start date filters
-        if (start_from) {
-            addFilter("start_date >= ?::date", start_from);
-        }
-
-        if (start_to) {
-            addFilter("start_date <= ?::date", start_to);
-        }
-
-        // Campaign end date filters
-        if (end_from) {
-            addFilter("end_date >= ?::date", end_from);
-        }
-
-        if (end_to) {
-            addFilter("end_date <= ?::date", end_to);
-        }
-
-        // Campaign creation date filters
-        if (created_from) {
-            addFilter("created_at >= ?::date", created_from);
-        }
-
-        if (created_to) {
-            addFilter(
-                "created_at < (?::date + INTERVAL '1 day')",
-                created_to
-            );
+        if (date_to) {
+            addFilter("c.start_date <= ?::date", date_to);
         }
 
         const whereClause = conditions.join(" AND ");
 
-        // 7. Total records
+        // Total matching campaigns
         const countResult = await pool.query(
             `SELECT COUNT(*)::int AS total
-             FROM campaigns
+             FROM campaigns c
              WHERE ${whereClause}`,
             values
         );
 
-        const total = countResult.rows[0].total;
+        // Fetch campaigns with city and employee counts
+        const dataValues = [...values];
+        dataValues.push(pageLimit);
+        const limitParam = dataValues.length;
 
-        // 8. Fetch campaigns
-        const dataValues = [...values, pageLimit, offset];
+        dataValues.push(offset);
+        const offsetParam = dataValues.length;
 
         const result = await pool.query(
-            `SELECT *
-             FROM campaigns
+            `SELECT
+                c.*,
+
+                (
+                    SELECT COUNT(*)::int
+                    FROM campaign_cities cc
+                    WHERE cc.campaign_id = c.id
+                ) AS total_cities,
+
+                (
+                    SELECT COUNT(DISTINCT cce.employee_id)::int
+                    FROM campaign_cities cc
+                    INNER JOIN campaign_city_employees cce
+                        ON cce.campaign_city_id = cc.id
+                    WHERE cc.campaign_id = c.id
+                    AND cce.status = 'ACTIVE'
+                ) AS total_employees
+
+             FROM campaigns c
              WHERE ${whereClause}
-             ORDER BY ${sortColumn} ${sortDirection}, id DESC
-             LIMIT $${dataValues.length - 1}
-             OFFSET $${dataValues.length}`,
+             ORDER BY c.created_at DESC
+             LIMIT $${limitParam}
+             OFFSET $${offsetParam}`,
             dataValues
         );
 
-        // 9. Response
+        const total = countResult.rows[0].total;
+
         return res.status(200).json({
             success: true,
             message: "Campaigns fetched successfully",
-
             pagination: {
-                total,
                 page: currentPage,
                 limit: pageLimit,
-                totalPages: Math.ceil(total / pageLimit),
-                hasNextPage: currentPage < Math.ceil(total / pageLimit),
-                hasPreviousPage: currentPage > 1
+                total,
+                total_pages: Math.ceil(total / pageLimit)
             },
-
             filters: {
-                search,
-                status,
-                product_name,
-                start_from,
-                start_to,
-                end_from,
-                end_to,
-                created_from,
-                created_to,
-                sort_by: sortColumn,
-                sort_order: sortDirection
+                status: status || null,
+                city_id: city_id || null,
+                employee_id: employee_id || null,
+                product_name: product_name || null,
+                search: search || null,
+                date_from: date_from || null,
+                date_to: date_to || null
             },
-
             data: result.rows
         });
 
     } catch (error) {
-        console.error("GET CAMPAIGNS ERROR:", error);
+        console.error("GET FILTERED CAMPAIGNS ERROR:", error);
 
         return res.status(500).json({
             success: false,
@@ -727,6 +675,7 @@ router.get("/", async (req, res) => {
         });
     }
 });
+
 router.get("/:id", async (req, res) => {
     try {
         const authHeader = req.headers.authorization;
@@ -940,10 +889,151 @@ router.post("/:id/cities", async (req, res) => {
     }
 });
 
+router.get("/:id/available-employees", async (req, res) => {
+    try {
+        const user = await authenticate(req, res);
+        if (!user) return;
+
+        const { id: campaignId } = req.params;
+        const { search, page = 1, limit = 20 } = req.query;
+
+        if (!isUUID(campaignId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid campaign ID"
+            });
+        }
+
+        const campaignResult = await pool.query(
+            `SELECT id, name, status
+             FROM campaigns
+             WHERE id = $1 AND company_id = $2`,
+            [campaignId, user.company_id]
+        );
+
+        if (!campaignResult.rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Campaign not found"
+            });
+        }
+
+        const currentPage = Math.max(parseInt(page) || 1, 1);
+        const pageLimit = Math.min(
+            Math.max(parseInt(limit) || 20, 1),
+            100
+        );
+        const offset = (currentPage - 1) * pageLimit;
+
+        const values = [campaignId, user.company_id];
+
+        let searchCondition = "";
+
+        if (search) {
+            values.push(`%${search}%`);
+            const p = values.length;
+
+            searchCondition = `
+                AND (
+                    e.employee_code ILIKE $${p}
+                    OR CONCAT_WS(' ', e.first_name, e.last_name)
+                        ILIKE $${p}
+                    OR e.email ILIKE $${p}
+                )
+            `;
+        }
+
+        const countResult = await pool.query(
+            `SELECT COUNT(*)::int AS total
+             FROM employees e
+             WHERE e.company_id = $2
+             AND e.is_active = TRUE
+
+             AND NOT EXISTS (
+                SELECT 1
+                FROM campaign_cities cc
+                INNER JOIN campaign_city_employees cce
+                    ON cce.campaign_city_id = cc.id
+                WHERE cc.campaign_id = $1
+                AND cce.employee_id = e.id
+                AND cce.status = 'ACTIVE'
+             )
+
+             ${searchCondition}`,
+            values
+        );
+
+        const dataValues = [...values];
+        dataValues.push(pageLimit);
+        const limitParam = dataValues.length;
+
+        dataValues.push(offset);
+        const offsetParam = dataValues.length;
+
+        const result = await pool.query(
+            `SELECT
+                e.id,
+                e.employee_code,
+                CONCAT_WS(' ', e.first_name, e.last_name)
+                    AS full_name,
+                e.email,
+                e.phone,
+                e.profile_image,
+                e.job_title,
+                e.department_id
+
+             FROM employees e
+
+             WHERE e.company_id = $2
+             AND e.is_active = TRUE
+
+             AND NOT EXISTS (
+                SELECT 1
+                FROM campaign_cities cc
+                INNER JOIN campaign_city_employees cce
+                    ON cce.campaign_city_id = cc.id
+                WHERE cc.campaign_id = $1
+                AND cce.employee_id = e.id
+                AND cce.status = 'ACTIVE'
+             )
+
+             ${searchCondition}
+
+             ORDER BY e.first_name ASC
+             LIMIT $${limitParam}
+             OFFSET $${offsetParam}`,
+            dataValues
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Available employees fetched successfully",
+            campaign: campaignResult.rows[0],
+            pagination: {
+                page: currentPage,
+                limit: pageLimit,
+                total: countResult.rows[0].total,
+                total_pages: Math.ceil(
+                    countResult.rows[0].total / pageLimit
+                )
+            },
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error("AVAILABLE CAMPAIGN EMPLOYEES ERROR:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch available employees"
+        });
+    }
+});
+
 
 // ==========================================
 // 2. GET - GET CAMPAIGN CITIES
-// GET /api/campaigns/:id/cities
+
 // ==========================================
 
 router.get("/:id/cities", async (req, res) => {
@@ -1159,4 +1249,217 @@ router.delete("/:id/cities/:cityId", async (req, res) => {
         });
     }
 });
+
+// ============================================
+// GET: CAMPAIGN VISITS WITH PAGINATION
+// ============================================
+
+router.get("/:campaignId/visits", async (req, res) => {
+    try {
+        const user = await authenticate(req, res);
+        if (!user) return;
+
+        const { campaignId } = req.params;
+        const { page = 1, limit = 20, status } = req.query;
+
+        // Validate campaign ID
+        if (!UUID_REGEX.test(campaignId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid campaign ID"
+            });
+        }
+
+        // Validate pagination
+        const currentPage = Math.max(parseInt(page, 10) || 1, 1);
+        const pageLimit = Math.min(
+            Math.max(parseInt(limit, 10) || 20, 1),
+            100
+        );
+        const offset = (currentPage - 1) * pageLimit;
+
+        // Validate visit status if supplied
+        const allowedStatuses = [
+            "PENDING",
+            "IN_PROGRESS",
+            "COMPLETED",
+            "REJECTED",
+            "CANCELLED"
+        ];
+
+        if (status && !allowedStatuses.includes(status)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid visit status"
+            });
+        }
+
+        // Verify campaign belongs to company
+        const campaignResult = await pool.query(
+            `SELECT id, name, status
+             FROM campaigns
+             WHERE id = $1
+               AND company_id = $2`,
+            [campaignId, user.company_id]
+        );
+
+        if (campaignResult.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Campaign not found"
+            });
+        }
+
+        const values = [campaignId, user.company_id];
+
+        let statusCondition = "";
+
+        if (status) {
+            values.push(status);
+            statusCondition = `AND v.status = $${values.length}`;
+        }
+
+        // Count visits
+        const countResult = await pool.query(
+            `SELECT COUNT(*)::int AS total
+             FROM target_visits v
+             INNER JOIN target_assignments a
+                ON a.id = v.assignment_id
+               AND a.company_id = v.company_id
+             WHERE a.campaign_id = $1
+               AND v.company_id = $2
+               ${statusCondition}`,
+            values
+        );
+
+        const total = countResult.rows[0].total;
+
+        // Fetch campaign visits
+        const dataValues = [...values, pageLimit, offset];
+
+        const result = await pool.query(
+            `SELECT
+                v.id AS visit_id,
+                v.assignment_id,
+                v.target_id,
+                v.employee_id,
+
+                v.visit_type,
+                v.status,
+                v.verification_status,
+
+                v.captured_latitude,
+                v.captured_longitude,
+                v.gps_accuracy_meters,
+                v.distance_from_target_meters,
+
+                v.location_captured_at,
+                v.started_at,
+                v.completed_at,
+                v.created_at,
+
+                a.scheduled_date,
+                a.status AS assignment_status,
+
+                t.target_name,
+                t.address,
+                t.city_id,
+                t.latitude AS target_latitude,
+                t.longitude AS target_longitude,
+
+                ci.city_name,
+                ci.state_name
+
+             FROM target_visits v
+
+             INNER JOIN target_assignments a
+                ON a.id = v.assignment_id
+               AND a.company_id = v.company_id
+
+             INNER JOIN targets t
+                ON t.id = v.target_id
+               AND t.company_id = v.company_id
+
+             LEFT JOIN cities ci
+                ON ci.id = t.city_id
+               AND ci.company_id = t.company_id
+
+             WHERE a.campaign_id = $1
+               AND v.company_id = $2
+               ${statusCondition}
+
+             ORDER BY v.created_at DESC
+
+             LIMIT $${dataValues.length - 1}
+             OFFSET $${dataValues.length}`,
+            dataValues
+        );
+
+        // Fetch employee details
+        const employeeIds = [
+            ...new Set(
+                result.rows
+                    .map(row => row.employee_id)
+                    .filter(Boolean)
+            )
+        ];
+
+        let employeeMap = {};
+
+        if (employeeIds.length > 0) {
+            const employeeResult = await Userspool.query(
+                `SELECT
+                    id,
+                    employee_code,
+                    full_name,
+                    email,
+                    phone,
+                    job_title
+                 FROM users
+                 WHERE id = ANY($1::uuid[])
+                   AND company_id = $2`,
+                [employeeIds, user.company_id]
+            );
+
+            employeeMap = Object.fromEntries(
+                employeeResult.rows.map(employee => [
+                    employee.id,
+                    employee
+                ])
+            );
+        }
+
+        const data = result.rows.map(row => ({
+            ...row,
+            employee: employeeMap[row.employee_id] || null
+        }));
+
+        return res.status(200).json({
+            success: true,
+            message: "Campaign visits fetched successfully",
+
+            campaign: campaignResult.rows[0],
+
+            pagination: {
+                total,
+                page: currentPage,
+                limit: pageLimit,
+                totalPages: Math.ceil(total / pageLimit),
+                hasNextPage: currentPage < Math.ceil(total / pageLimit),
+                hasPreviousPage: currentPage > 1
+            },
+
+            data
+        });
+
+    } catch (error) {
+        console.error("GET CAMPAIGN VISITS ERROR:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch campaign visits"
+        });
+    }
+});
+
 module.exports = router;

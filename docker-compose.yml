@@ -1,0 +1,36 @@
+services:
+  backend:
+    build: .
+    container_name: ircs_HRM
+    restart: always
+
+    ports:
+      - "3002:3002"
+
+    volumes:
+      - /var/www/IRCS_test/stackenzoemp-firebase-adminsdk-fbsvc-85118c0cce.json:/app/stackenzoemp-firebase-adminsdk-fbsvc-85118c0cce.json:ro
+      - /var/www/IRCS_test/speakerircs-firebase-adminsdk-fbsvc-c5803c9d40.json:/app/speakerircs-firebase-adminsdk-fbsvc-c5803c9d40.json:ro 
+      - /var/www/IRCS_data/speaker_audio:/app/speaker_audio
+    networks:
+      - db_default
+  bullmq:
+   build: .
+   container_name: ircs_bullmq
+   restart: always
+   command: node bullmq/workers/shiftWorker.js
+   depends_on:
+    - backend
+   networks:
+    - db_default
+  salary_worker:
+    build: .
+    container_name: ircs_salary_worker
+    restart: always
+    command: node bullmq/workers/salaryWorker.js
+    depends_on:
+      - backend
+    networks:
+      - db_default
+networks:
+  db_default:
+    external: true

@@ -113,5 +113,63 @@ router.post("/", async (req, res) => {
         });
     }
 });
+router.get("/", async (req, res) => {
+    try {
+        // 1. Authentication
+        const authHeader = req.headers.authorization;
 
+        if (!authHeader?.startsWith("Bearer ")) {
+            return res.status(401).json({
+                success: false,
+                message: "Authorization token required"
+            });
+        }
+
+        let user;
+
+        try {
+            user = await veriftJWT(authHeader.split(" ")[1]);
+        } catch (error) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid or expired token"
+            });
+        }
+
+        if (!user?.id || !user?.company_id) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid user information"
+            });
+        }
+
+        // 2. Fetch available cities for this company
+        const result = await pool.query(
+            `SELECT
+                id,
+                state_name,
+                city_name,
+                created_at
+             FROM cities
+             WHERE company_id = $1
+             ORDER BY state_name ASC, city_name ASC`,
+            [user.company_id]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Cities fetched successfully",
+            count: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+        console.error("FETCH CITIES ERROR:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch cities"
+        });
+    }
+});
 module.exports = router;
